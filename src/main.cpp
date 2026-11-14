@@ -1,401 +1,480 @@
-#include <Arduino.h>
+﻿#include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
-#include <Preferences.h>
-#include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
 #include <ArduinoJson.h>
-
-namespace {
-constexpr char AP_NAME[] = "Chaster-ESP32";
-constexpr char AP_PASSWORD[] = "chaster32";
-constexpr char API_BASE[] = "https://api.chaster.app";
-constexpr uint32_t REFRESH_MS = 30000;
-const IPAddress AP_IP(192,168,4,1), AP_GATEWAY(192,168,4,1), AP_SUBNET(255,255,255,0);
-bool setupAP = false;
-void startSetupAP();
 
 WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
-String wifiSsid, wifiPassword, holderToken, lockId, dashboardPassword;
-String role = "keyholder", lastJson = "{}", lastError;
-uint32_t lastRefresh = 0;
-bool handoverPending = false;
 
-String htmlEscape(String s) {
-  s.replace("&", "&amp;"); s.replace("<", "&lt;");
-  s.replace(">", "&gt;"); s.replace("\"", "&quot;");
-  s.replace("'", "&#39;"); return s;
-}
-// Only the keyholder account is ever used for Chaster API requests.
-String activeToken() { return handoverPending ? "" : holderToken; }
-bool requireAuth() {
-  if (dashboardPassword.length()) {
-    if (server.authenticate("admin", dashboardPassword.c_str())) return true;
-    server.requestAuthentication(); return false;
-  }
-  // Legacy devices without a dashboard password may only view setup/state and set one.
-  // Block every control/configuration endpoint until the password is provisioned.
-  String uri = server.uri();
-  bool provisioned = holderToken.length();
-  bool allowedWithoutPassword = !provisioned || uri == "/" || uri == "/api/state" ||
-                                uri == "/api/set-password" || (handoverPending && uri == "/api/config");
-  if (allowedWithoutPassword) return true;
-  server.send(423, "application/json", "{\"ok\":false,\"error\":\"Set a dashboard password before using device controls.\"}");
-  return false;
-}
+struct Config {
+  String role;           // "wearer" or "holder"
+  String wifiSsid;
+  String wifiPass;
+  String apiBase;
+  String wearerToken;    // preserved privately
+  String holderToken;    // keyholder token
+  String viewMode;       // "wearer", "keyholder", "lock" (data view)
+  String lockId;         // for focused lock view
+  bool handoverPending = false;
+} cfg;
 
-void sendJson(int code, const String &body) {
-  server.sendHeader("Cache-Control", "no-store");
-  server.sendHeader("X-Content-Type-Options", "nosniff");
-  server.send(code, "application/json", body);
-}
-void sendError(int code, const String &message) {
-  JsonDocument d; d["ok"] = false; d["error"] = message;
-  String out; serializeJson(d, out); sendJson(code, out);
-}
-bool apiRequest(const String &method, const String &path, const String &body, String &response) {
-  if (WiFi.status() != WL_CONNECTED) { lastError = "Wi-Fi is not connected."; return false; }
-  String token = activeToken();
-  token.trim();
-  // Accept either the raw developer token or a copied "Bearer <token>" value.
-  if (token.startsWith("Bearer ")) { token.remove(0, 7); token.trim(); }
-  if (!token.length()) { lastError = "No keyholder Chaster API token configured."; return false; }
-  WiFiClientSecure client;
-  // TODO: replace setInsecure() with Chaster's validated CA chain before production use.
-  client.setInsecure();
-  HTTPClient http;
-  if (!http.begin(client, String(API_BASE) + path)) { lastError = "Could not start HTTPS connection to Chaster."; return false; }
-  http.setTimeout(15000);
-  http.addHeader("Authorization", "Bearer " + token);
-  http.addHeader("Accept", "application/json");
-  int code = -1;
-  if (method == "GET") code = http.GET();
-  else { http.addHeader("Content-Type", "application/json"); code = http.POST(body); }
-  response = http.getString(); http.end();
-  if (code < 200 || code >= 300) {
-    lastError = "Chaster API HTTP " + String(code) + ": " + response;
-    if (code == 401) lastError = "Chaster rejected the " + role + " API token (401). Generate a fresh Chaster Public API developer token while signed into the account that owns this role, then re-enter it in setup. Check that the token is not expired or revoked. Response: " + response;
-    else if (code == 403) {
-      bool readOnly = method == "GET" || path.endsWith("/history") || path == "/keyholder/locks/search";
-      String scope = role == "keyholder" ? (readOnly ? "keyholder:read" : "keyholder:write") : (readOnly ? "locks:read" : "locks:write");
-      lastError = "Chaster denied this request (403). Check the active account token has the " + scope + " scope and that this lock permits the requested action for this role. Response: " + response;
-    }
-    else if (code == 404) lastError = "Chaster could not find this lock or endpoint (404). Check the selected lock ID and confirm it is accessible to the active Chaster account. Response: " + response;
-    return false;
-  }
-  lastError = ""; return true;
-}
-void refreshLock() {
-  lastRefresh = millis();
-  String response;
-  bool ok = false;
-  if (lockId.length()) ok = apiRequest("GET", "/locks/" + lockId, "", response);
-  else ok = apiRequest("POST", "/keyholder/locks/search", R"({"limit":50,"page":0,"status":"locked"})", response);
-  if (ok) { lastJson = response; lastRefresh = millis(); }
-}
-String dashboardPage() {
-  return R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#0b1020"><title>Chaster Control</title><style>
-:root{color-scheme:dark;--bg:#090e1b;--panel:#111a2d;--panel2:#151f35;--line:#26344f;--text:#edf3ff;--muted:#94a3bd;--accent:#8b9cff;--accent2:#6077ed;--good:#46d6a0;--warn:#ffbf69;--bad:#ff7485;--field:#0b1425}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 15% -10%,#25365c 0,transparent 42%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
-main{width:min(1100px,100%);margin:auto;padding:28px 22px 60px}.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:24px}
-.brand{display:flex;align-items:center;gap:13px}.logo{width:44px;height:44px;border-radius:14px;background:linear-gradient(145deg,#a5b2ff,#596ee5);display:grid;place-items:center;color:#10172a;font-size:23px;font-weight:900;box-shadow:0 8px 28px #647cff40}
-.eyebrow{font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--accent);font-weight:800}.brand h1{font-size:22px;letter-spacing:-.5px;margin:0}.muted{color:var(--muted);font-size:13px}
-.pill{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:999px;background:#111a2dcc;color:var(--muted);font-size:12px}.dot{width:8px;height:8px;border-radius:50%;background:var(--warn)}.dot.good{background:var(--good);box-shadow:0 0 12px #46d6a080}.dot.bad{background:var(--bad)}
-.hero{background:linear-gradient(120deg,#1a2947,#121b30 68%);border:1px solid #344666;border-radius:24px;padding:26px;margin-bottom:16px;box-shadow:0 18px 60px #0003}
-.herohead{display:flex;justify-content:space-between;gap:16px;align-items:flex-start}.hero h2{font-size:25px;letter-spacing:-.7px;margin:4px 0}.hero p{margin:4px 0;color:#aab8d1}.lockid{font:12px ui-monospace,monospace;color:#aab8d1;overflow-wrap:anywhere}
-.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:20px 0 14px}.stat{padding:16px;border-radius:16px;background:#0b142866;border:1px solid #34425f}.statlabel{font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:var(--muted);font-weight:700}.statvalue{font-size:clamp(21px,3vw,30px);font-weight:750;letter-spacing:-.8px;font-variant-numeric:tabular-nums;margin-top:5px}
-.progress-track{height:8px;background:#080e1b;border-radius:99px;overflow:hidden;margin-top:15px}.progress-fill{height:100%;width:0;background:linear-gradient(90deg,#6c83ff,#55d6b0);border-radius:99px;transition:width .35s}.progress-caption{display:flex;justify-content:space-between;gap:10px;margin-top:7px;color:var(--muted);font-size:12px}
-.layout{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(280px,.8fr);gap:16px;align-items:start}.stack{display:grid;gap:16px}.card{background:linear-gradient(160deg,#141f34,#10192b);border:1px solid var(--line);border-radius:20px;padding:20px;box-shadow:0 10px 32px #0002}.cardhead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}.card h2{font-size:16px;margin:0;letter-spacing:-.2px}.tag{font-size:11px;color:var(--accent);background:#647cff1a;border:1px solid #647cff38;padding:4px 8px;border-radius:99px}
-.details{display:grid;grid-template-columns:1fr 1fr;gap:10px}.detail{padding:12px;border-radius:12px;background:#0b1425;border:1px solid #202e47;min-width:0}.detail span{display:block;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.8px}.detail strong{display:block;margin-top:4px;font-size:14px;overflow-wrap:anywhere}
-button,input,select{font:inherit}button{border:0;border-radius:11px;padding:11px 14px;background:var(--accent2);color:white;font-weight:700;cursor:pointer;transition:filter .15s,transform .15s}button:hover{filter:brightness(1.12)}button:active{transform:translateY(1px)}button.secondary{background:#253653;color:#e4ebff;border:1px solid #344765}button.danger{background:#7e3448;color:#ffe9ed}button:disabled{opacity:.5;cursor:not-allowed}
-input{width:100%;padding:11px 12px;border-radius:10px;border:1px solid #34445f;background:var(--field);color:var(--text);outline:none}input:focus{border-color:var(--accent);box-shadow:0 0 0 3px #8b9cff20}label{display:block;color:var(--muted);font-size:12px;margin:12px 0 6px}
-.actions{display:grid;grid-template-columns:1fr 1fr;gap:9px}.fieldrow{display:grid;grid-template-columns:1fr 1fr;gap:9px}.message{padding:11px 13px;background:#0b1425;border:1px solid #263650;border-radius:11px;color:var(--muted);font-size:13px;margin-top:12px;overflow-wrap:anywhere}.message.error{border-color:#814050;color:#ffb6c0}.message.success{border-color:#28644f;color:#a4f2d3}
-.history{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#0a1323;border:1px solid #22314a;padding:13px;border-radius:12px;font:12px/1.55 ui-monospace,monospace;color:#c5d2eb}
-details{margin-top:14px}summary{cursor:pointer;color:var(--muted);font-size:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto;background:#0a1323;padding:12px;border-radius:10px;font-size:11px;color:#c5d2eb}
-form .submit{width:100%;margin-top:14px}.hidden{display:none!important}.notice{padding:13px;border:1px solid #3a4d70;background:#101c31;border-radius:12px;margin:12px 0;color:#bdcbe4;font-size:13px}
-.footer{text-align:center;color:#62718b;font-size:11px;margin-top:24px}
-@media(max-width:760px){main{padding:18px 14px 40px}.layout{grid-template-columns:1fr}.hero{padding:20px}.stats{gap:8px}.stat{padding:12px}.statvalue{font-size:22px}}
-@media(max-width:460px){.topbar{align-items:flex-start}.brand h1{font-size:19px}.pill{font-size:11px;padding:7px 9px}.herohead{display:block}.stats{grid-template-columns:1fr}.statvalue{font-size:25px}.details{grid-template-columns:1fr 1fr}.card{padding:16px}}
+const unsigned long WIFI_TIMEOUT_MS = 15000;
+const char* AP_SSID = "lockdash";
+const char* AP_PASSWORD = "lockdash";
+const IPAddress AP_IP(192, 168, 4, 1);
+const IPAddress AP_GATEWAY(192, 168, 4, 1);
+const IPAddress AP_SUBNET(255, 255, 255, 0);
+bool setupAP = false;
+String lastError;
+
+void startSetupAP();
+bool connectWiFi();
+void sendJson(int code, JsonDocument& d);
+
+String activeToken() { return cfg.role == "holder" ? cfg.holderToken : cfg.wearerToken; }
+
+const char INDEX_HTML[] PROGMEM = R"HTML(
+<!doctype html><html><head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b1020">
+<title>Chaster</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--text:#151922;--muted:#69707d;--line:#e2e5ea;--accent:#5268ee;--danger:#b42318;--success:#18794e;--field:#fff;--fieldBorder:#cfd4dc;--notice:#f7f8fa}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0b1020;--card:#121a2b;--text:#eef2ff;--muted:#9aa7c0;--line:#26334b;--accent:#6478ff;--danger:#ff8f9b;--success:#65d6a2;--field:#0d1526;--fieldBorder:#34435f;--notice:#17233a}
+@media (prefers-color-scheme:dark){:root:not([data-theme]){color-scheme:dark;--bg:#0b1020;--card:#121a2b;--text:#eef2ff;--muted:#9aa7c0;--line:#26334b;--accent:#6478ff;--danger:#ff8f9b;--success:#65d6a2;--field:#0d1526;--fieldBorder:#34435f;--notice:#17233a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,sans-serif}main{max-width:940px;margin:0 auto;padding:28px 16px 48px}
+h1{margin:0 0 20px;font-size:30px;letter-spacing:-.03em}h2{margin:0 0 14px;font-size:18px}h3{font-size:14px;margin:18px 0 8px}.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin:14px 0;box-shadow:0 12px 30px rgba(0,0,0,.12)}
+.hidden{display:none!important}.muted{color:var(--muted)}.small{font-size:13px}.label{display:block;font-size:13px;font-weight:600;margin:12px 0 6px}
+input,select,button{width:100%;font:inherit;border-radius:10px;padding:11px 12px}input,select{background:var(--field);border:1px solid var(--fieldBorder);color:var(--text)}
+button{border:1px solid var(--accent);background:linear-gradient(135deg,#7184ff,#5268ee);color:#fff;font-weight:650;cursor:pointer}button.secondary{background:var(--field);color:var(--text);border-color:var(--fieldBorder)}button.danger{background:var(--field);color:var(--danger);border-color:#e0b4b0}button:disabled{opacity:.55}
+.roles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.roles button{background:var(--field);color:var(--text);border-color:var(--fieldBorder);padding:14px 8px}.roles button.selected{background:var(--accent);color:#fff;border-color:var(--accent)}
+.row{display:grid;grid-template-columns:1fr auto;gap:8px}.row button{width:auto;min-width:90px}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.statusline{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding:12px 0}.statusline:last-child{border-bottom:0}.statusValue{font-weight:600;text-align:right}
+.notice{background:var(--notice);border:1px solid var(--line);border-radius:9px;padding:11px;margin-top:12px;font-size:13px}.pill{display:inline-block;padding:4px 10px;border:1px solid var(--line);border-radius:999px;font-size:12px;margin:2px 6px 2px 0;background:var(--field)}
+.success{color:var(--success)}.error{color:var(--danger)}.topline{display:flex;justify-content:space-between;align-items:center;gap:10px}.topline button{width:auto}
+.list{display:grid;gap:10px}.lockItem{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--notice)}.lockItem h3{margin:0 0 6px;font-size:16px}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--notice);border:1px solid var(--line);border-radius:10px;padding:10px;max-height:260px;overflow:auto}
+.footerActions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+@media(max-width:560px){.grid2,.footerActions,.roles{grid-template-columns:1fr}.row{grid-template-columns:1fr}}
 </style></head><body><main>
-<header class="topbar"><div class="brand"><div class="logo">C</div><div><div class="eyebrow">Chaster device</div><h1>Control centre</h1></div></div><div class="pill"><i id="connectionDot" class="dot"></i><span id="connectionText">Connecting…</span></div></header>
-<div id="status" class="notice">Connecting to your ESP32…</div>
-<section id="setup" class="card"><div class="eyebrow">First-time setup</div><h2 style="font-size:22px;margin:5px 0 8px">Connect your keyholder account</h2><div id="handoverInfo" class="notice hidden">Enter the keyholder account's Wi-Fi details, Chaster developer token and lock ID.</div>
-<form id="config"><label>Wi-Fi network name</label><input name="ssid" required autocomplete="off"><label>Wi-Fi password</label><input name="wifiPassword" type="password" autocomplete="new-password"><label>Keyholder Chaster developer token</label><input name="token" type="password" required autocomplete="new-password"><label>Chaster lock ID</label><input name="lockId" required autocomplete="off" placeholder="Paste the lock ID"><label>Dashboard password (minimum 10 characters)</label><input name="dashboardPassword" type="password" minlength="10" autocomplete="new-password"><button class="submit" type="submit" id="saveBtn">Save and connect</button></form><p class="muted">All Chaster requests are made using this keyholder account.</p></section>
-<section id="dashboard" class="hidden">
-<div class="hero"><div class="herohead"><div><div class="eyebrow">Keyholder dashboard</div><h2 id="heroTitle">Your selected lock</h2><p id="heroSubtitle">Live overview from Chaster</p></div><span class="tag" id="lockStatus">WAITING FOR DATA</span></div>
-<div class="lockid" id="heroLockId">No lock ID selected</div>
-<div class="stats"><div class="stat"><div class="statlabel">Time elapsed</div><div class="statvalue" id="elapsed">—</div></div><div class="stat"><div class="statlabel">Time remaining</div><div class="statvalue" id="remaining">—</div></div><div class="stat"><div class="statlabel">Lock state</div><div class="statvalue" id="frozenState">—</div></div></div>
-<div class="progress-track"><div class="progress-fill" id="timeProgress"></div></div><div class="progress-caption"><span id="progressLeft">Lock progress</span><span id="progressRight">Waiting for lock dates</span></div></div>
-<div class="layout"><div class="stack">
-<section class="card"><div class="cardhead"><h2>Session</h2><span class="tag">LOCK DETAILS</span></div><div class="details" id="sessionDetails"></div><details><summary>View raw Chaster response</summary><pre id="lockData">Waiting for Chaster data…</pre></details></section>
-<section class="card"><div class="cardhead"><h2>Wearer</h2><span class="tag">ACCOUNT</span></div><div class="details" id="wearerDetails"></div></section>
-<section class="card"><div class="cardhead"><h2>Keyholder</h2><span class="tag">ACCOUNT & PERMISSIONS</span></div><div class="details" id="keyholderDetails"></div><details><summary>View keyholder permissions</summary><pre id="permissionData">Waiting for permission data…</pre></details></section>
-<section class="card"><div class="cardhead"><h2>Lock history</h2><span class="tag">RECENT EVENTS</span></div><p class="muted">History for the selected lock, fetched directly from Chaster.</p><button class="secondary" onclick="loadHistory()">Load recent history</button><pre class="history" id="history">Select a lock to view its history.</pre></section>
+<h1>Chaster</h1>
 
-</div><div class="stack">
-<section class="card"><div class="cardhead"><h2>Lock controls</h2><span class="tag">ACTIONS</span></div><div class="actions"><button onclick="freeze(true)">Freeze lock</button><button class="secondary" onclick="freeze(false)">Unfreeze lock</button></div><label>Adjust lock time</label><div class="fieldrow"><div><label>Hours</label><input id="hours" type="number" min="0" max="8760" value="1"></div><div><label>Minutes</label><input id="minutes" type="number" min="0" max="59" value="0"></div></div><div class="actions" style="margin-top:10px"><button onclick="changeTime(true)">Add time</button><button class="danger" onclick="changeTime(false)">Remove time</button></div><div id="actionMsg" class="message">Choose an action. Chaster will confirm whether it is permitted for this lock.</div></section>
-<section class="card"><div class="cardhead"><h2>Connection</h2><span class="tag">DEVICE</span></div><div class="detail"><span>Wi-Fi network</span><strong id="networkName">—</strong></div><div class="detail" style="margin-top:9px"><span>Device address</span><strong id="deviceIp">—</strong></div><form id="wifiForm"><label>Change Wi-Fi network</label><input id="wifiSsid" name="ssid" required autocomplete="off" placeholder="Network name"><label>Wi-Fi password</label><input name="wifiPassword" type="password" autocomplete="new-password" placeholder="Leave blank for open network"><button class="submit" type="submit">Save Wi-Fi settings</button></form></section>
-<div id="passwordSetup" class="card hidden"><h2>Secure dashboard</h2><p class="muted">Set a unique password to protect dashboard controls.</p><form id="passwordForm"><label>New dashboard password</label><input name="password" type="password" minlength="10" required autocomplete="new-password"><button class="submit" type="submit">Save password</button></form></div>
-<section class="card"><div class="cardhead"><h2>Configuration</h2><span class="tag">DEVICE & KEYHOLDER</span></div><div class="eyebrow" style="margin:4px 0 8px">Selected lock</div><p class="muted">Choose which lock this keyholder device manages.</p><label>Chaster lock ID</label><input id="lockIdInput" autocomplete="off" spellcheck="false" placeholder="Paste the Chaster lock ID"><button style="width:100%;margin-top:10px" onclick="saveLockId()">Save selected lock</button><div id="lockMessage" class="message">The dashboard refreshes the selected lock automatically.</div><div style="height:1px;background:var(--line);margin:20px 0"></div><div class="eyebrow" style="margin:4px 0 8px">Account & device</div><form id="tokenUpdate"><label>Replace keyholder Chaster token</label><input name="token" type="password" required autocomplete="new-password" placeholder="Paste a fresh keyholder token"><button class="submit" type="submit">Update Chaster token</button></form><button class="danger" style="width:100%;margin-top:12px" onclick="resetDevice()">Clear all credentials</button></section>
-</div></div></section><div class="footer">Chaster Control Centre · ESP32 keyholder edition</div></main><script>
-const $=id=>document.getElementById(id);let selectedLockId='',lockStart=0,lockEnd=0,lastData={};
-async function call(url,opts={}){const r=await fetch(url,opts);const t=await r.text();let d;try{d=JSON.parse(t)}catch(e){throw new Error(t||('HTTP '+r.status))}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
-function msg(id,s,kind=''){const el=$(id);if(!el)return;el.textContent=s;el.classList.toggle('error',kind==='error');el.classList.toggle('success',kind==='success')}
-function duration(ms){if(!Number.isFinite(ms))return '—';let n=Math.max(0,Math.floor(ms/1000)),d=Math.floor(n/86400);n%=86400;let h=Math.floor(n/3600);n%=3600;return (d?d+'d ':'')+(h?h+'h ':'')+Math.floor(n/60)+'m '+(n%60)+'s'}
-function dateValue(v){if(v===undefined||v===null||v==='')return 0;if(typeof v==='number')return v<1e12?v*1000:v;const n=Date.parse(v);return Number.isFinite(n)?n:0}
-function pick(o,keys){for(const k of keys){if(o&&o[k]!==undefined&&o[k]!==null&&o[k]!=='')return o[k]}return null}
-function unwrap(d){if(!d||typeof d!=='object')return {};for(const k of ['lock','item'])if(d[k]&&typeof d[k]==='object')return d[k];if(d.data&&typeof d.data==='object'&&!Array.isArray(d.data)){for(const k of ['lock','item'])if(d.data[k]&&typeof d.data[k]==='object')return d.data[k];return d.data}return d}
-function formatDate(t){return t?new Date(t).toLocaleString():'—'}
-function renderDetails(id,entries){const box=$(id);box.textContent='';for(const [label,value] of entries){const item=document.createElement('div');item.className='detail';const name=document.createElement('span');name.textContent=label;const val=document.createElement('strong');val.textContent=value===undefined||value===null||value===''?'—':String(value);item.append(name,val);box.appendChild(item)}}
-function yesNo(v){return v===true?'Yes':v===false?'No':'Unknown'}
-function accountState(a){if(!a)return [['Account','Not supplied']];return [['Username',a.username],['User ID',a._id],['Online',a.online===true?'Online':a.online===false?'Offline':'Unknown'],['Role',a.role],['Joined',a.joinedAt],['Premium',yesNo(a.isPremium)],['Disabled',yesNo(a.isDisabled)],['Suspended',yesNo(a.isSuspended)]]}
-function renderData(raw){lastData=raw||{};const d=unwrap(lastData);const id=pick(d,['_id','id','lockId'])||selectedLockId;const title=pick(d,['title','name','lockName'])||'Selected Chaster lock';const status=pick(d,['status','state'])||'Unknown';const frozen=pick(d,['isFrozen','frozen']);const start=dateValue(pick(d,['startDate','startAt','startedAt','createdAt','start']));const end=dateValue(pick(d,['endDate','endAt','endsAt','expectedEndDate','end']));lockStart=start;lockEnd=end;
-msg('heroTitle',String(title));msg('heroSubtitle',String(pick(d,['description','message'])||'Live overview from your Chaster keyholder account'));msg('heroLockId',id?'LOCK ID · '+id:'No lock ID selected');msg('lockStatus',String(status).toUpperCase());msg('frozenState',frozen===true?'Frozen':frozen===false?'Active':'Unknown');
-renderDetails('sessionDetails',[
-['Lock ID',id],['Title',title],['Status',status],['Lock type',pick(d,['lockType'])],
-['Started',formatDate(start)],['Ends',formatDate(end)],['Minimum date',formatDate(dateValue(pick(d,['minDate'])))],
-['Maximum date',formatDate(dateValue(pick(d,['maxDate'])))],['Minimum limit',formatDate(dateValue(pick(d,['minLimitDate'])))],
-['Maximum limit',formatDate(dateValue(pick(d,['maxLimitDate'])))],['Frozen',yesNo(frozen)],
-['Frozen at',formatDate(dateValue(pick(d,['frozenAt'])))],['Unlocked at',formatDate(dateValue(pick(d,['unlockedAt'])))],
-['Unlock ready',yesNo(pick(d,['isReadyToUnlock']))],['Can be unlocked',yesNo(pick(d,['canBeUnlocked']))],
-['Time visible',yesNo(pick(d,['isAllowedToViewTime']))],['Timer shown',yesNo(pick(d,['displayRemainingTime']))],
-['Time limits enabled',yesNo(pick(d,['limitLockTime']))],['Last API update',formatDate(dateValue(pick(d,['updatedAt'])))],
-['Created',formatDate(dateValue(pick(d,['createdAt'])))],['Total duration',pick(d,['totalDuration'])!==null?duration(Number(pick(d,['totalDuration']))):'—']
-]);
-renderDetails('wearerDetails',accountState(d.user));
-renderDetails('keyholderDetails',accountState(d.keyholder));
-const grants=d.permissions&&Array.isArray(d.permissions.grants)?d.permissions.grants:[];
-$('permissionData').textContent=grants.length?grants.map(g=>{const subjects=g.subjects||{};return (g.resource||'Permission')+'\\n  Keyholder: '+((subjects.keyholder||[]).join(', ')||'Not granted')+'\\n  Wearer: '+((subjects.wearer||[]).join(', ')||'Not granted')}).join('\\n\\n'):'No permission grants supplied by Chaster.';
-$('lockData').textContent=JSON.stringify(lastData,null,2);
-const total=end&&start?end-start:0,elapsed=start?Date.now()-start:0,remaining=end?end-Date.now():0;const pct=total>0?Math.max(0,Math.min(100,elapsed/total*100)):0;$('timeProgress').style.width=pct+'%';msg('progressLeft',total>0?Math.round(pct)+'% elapsed':'Lock progress');msg('progressRight',total>0?duration(Math.max(0,remaining))+' left':'Waiting for lock dates');timer()}
-function timer(){msg('elapsed',lockStart?duration(Date.now()-lockStart):'—');msg('remaining',lockEnd?duration(lockEnd-Date.now()):'—')}
-async function loadState(){try{const x=await call('/api/state');selectedLockId=x.lockId||'';if(!$('lockIdInput').matches(':focus'))$('lockIdInput').value=selectedLockId;if(!x.configured){$('setup').classList.remove('hidden');$('dashboard').classList.add('hidden');$('handoverInfo').classList.remove('hidden');msg('status','Keyholder setup · connect to Chaster-ESP32');$('connectionText').textContent='Setup required';$('connectionDot').className='dot';return}
-$('setup').classList.add('hidden');$('dashboard').classList.remove('hidden');$('passwordSetup').classList.toggle('hidden',!x.needsPassword);$('networkName').textContent=x.wifiSsid||'—';$('deviceIp').textContent=x.ip||'—';if(!$('wifiSsid').value)$('wifiSsid').value=x.wifiSsid||'';const connected=!!x.connected;$('connectionText').textContent=connected?'Wi-Fi connected':'Wi-Fi offline';$('connectionDot').className='dot '+(connected?'good':'bad');msg('status',x.apiError?'Chaster API · '+x.apiError:(connected?'Connected to '+(x.wifiSsid||'Wi-Fi')+' · '+x.ip:'Wi-Fi disconnected'),x.apiError?'error':'success');renderData(x.data||{});if(!selectedLockId)msg('lockMessage','Enter and save a lock ID to load its details.')}catch(e){$('setup').classList.remove('hidden');$('dashboard').classList.add('hidden');$('handoverInfo').classList.remove('hidden');$('connectionText').textContent='Setup mode';$('connectionDot').className='dot bad';msg('status','Could not read device state: '+e.message+'. You can still try entering your setup details below.','error')}}
-async function refresh(){try{await call('/api/refresh',{method:'POST'});await loadState()}catch(e){msg('actionMsg',e.message,'error')}}
-async function saveLockId(){const id=$('lockIdInput').value.trim();if(!id){msg('lockMessage','Enter a Chaster lock ID.','error');return}try{await call('/api/select-lock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lockId:id})});msg('lockMessage','Selected lock saved. Loading its Chaster details.','success');await refresh()}catch(e){msg('lockMessage',e.message,'error')}}
-async function freeze(value){if(!selectedLockId){msg('actionMsg','Select and save a lock first.','error');return}if(!confirm((value?'Freeze':'Unfreeze')+' this lock?'))return;try{const x=await call('/api/freeze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({isFrozen:value})});msg('actionMsg',x.message||'Chaster accepted the request.','success');await refresh()}catch(e){msg('actionMsg',e.message,'error')}}
-async function changeTime(add){if(!selectedLockId){msg('actionMsg','Select and save a lock first.','error');return}let h=Number($('hours').value),m=Number($('minutes').value);if(!Number.isInteger(h)||!Number.isInteger(m)||h<0||m<0||m>59||(!h&&!m)){msg('actionMsg','Enter a positive duration.','error');return}let sec=(h*3600+m*60)*(add?1:-1);if(!confirm((add?'Add ':'Remove ')+h+'h '+m+'m?'))return;try{const x=await call('/api/update-time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({duration:sec})});msg('actionMsg',x.message||'Chaster accepted the request.','success');await refresh()}catch(e){msg('actionMsg',e.message,'error')}}
-async function loadHistory(){if(!selectedLockId){msg('history','Enter and save a Chaster lock ID first.');return}msg('history','Loading recent history for '+selectedLockId+'…');try{const x=await call('/api/history',{method:'POST'});msg('history',JSON.stringify(x.data,null,2))}catch(e){msg('history','Could not load history: '+e.message)}}
-async function resetDevice(){if(!confirm('Erase all Chaster credentials and Wi-Fi settings?'))return;try{await call('/api/reset',{method:'POST'});msg('status','Credentials cleared. Restarting…')}catch(e){msg('status',e.message,'error')}}
-$('config').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target),p={ssid:f.get('ssid'),wifiPassword:f.get('wifiPassword'),token:f.get('token'),lockId:f.get('lockId'),dashboardPassword:f.get('dashboardPassword')};try{await call('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});msg('status','Saved. Restarting…')}catch(err){msg('status',err.message,'error')}});
-$('wifiForm').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target);try{await call('/api/update-wifi',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:f.get('ssid'),wifiPassword:f.get('wifiPassword')})});msg('status','Wi-Fi settings saved. Restarting…')}catch(err){msg('status',err.message,'error')}});
-$('passwordForm').addEventListener('submit',async e=>{e.preventDefault();const password=new FormData(e.target).get('password');try{await call('/api/set-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})});msg('status','Dashboard password saved. Restarting…')}catch(err){msg('status',err.message,'error')}});
-$('tokenUpdate').addEventListener('submit',async e=>{e.preventDefault();const token=new FormData(e.target).get('token');try{await call('/api/update-token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});msg('status','Keyholder token saved. Restarting…')}catch(err){msg('status',err.message,'error')}});
-loadState();setInterval(()=>{if(!$('dashboard').classList.contains('hidden'))loadState()},30000);setInterval(timer,1000);
-</script></body></html>)HTML";
+<section id="setup" class="card hidden">
+  <div class="topline"><h2>Setup</h2><button class="secondary" type="button" id="scanTop" onclick="scanWifi()">Scan Wi-Fi</button></div>
+  <button id="settingsBack" type="button" class="secondary hidden" onclick="backToDash()" style="margin-bottom:10px">Back</button>
+  <div id="apInfo" class="notice hidden">Setup network is active. Connect to <b>lockdash</b> (password <b>lockdash</b>) and open <b>192.168.4.1</b>.</div>
+  <div id="handoverInfo" class="notice hidden">Handover setup: enter your Wi-Fi and your own Key Holder API token. Any previously stored wearer credentials remain private on this ESP32 and are not requested or displayed.</div>
+  <p id="wifiInfo" class="muted small"></p>
+
+  <label class="label">Appearance</label>
+  <select id="themeSelect" onchange="setTheme(this.value)"><option value="dark">Dark</option><option value="light">Light</option><option value="system">System</option></select>
+
+  <div id="roleSection"><h3>Role</h3>
+    <div class="roles">
+      <button type="button" id="roleWearer" onclick="chooseRole('wearer')">Wearer</button>
+      <button type="button" id="roleHolder" onclick="chooseRole('holder')">Key Holder</button>
+    </div>
+    <p id="roleText" class="muted small"></p>
+  </div>
+
+  <div id="fields" class="hidden">
+    <h3>Wi-Fi</h3>
+    <div class="row"><select id="ssid"><option value="">Select network</option></select><button type="button" id="scanBtn" onclick="scanWifi()">Scan</button></div>
+    <label class="label">Or enter SSID</label>
+    <input id="ssidManual" autocomplete="off" placeholder="Network name">
+    <label class="label">Wi-Fi password</label>
+    <input id="wpass" type="password" autocomplete="off" placeholder="Leave blank to keep saved password">
+
+    <div id="keyFields">
+      <h3>Chaster API</h3>
+      <label class="label">API Base URL</label><input id="base" placeholder="https://api.chaster.app">
+      <div id="wearerFields">
+        <label class="label">Wearer developer token (Bearer)</label>
+        <input id="wtoken" type="password" autocomplete="off" placeholder="Enter wearer token">
+      </div>
+      <div id="holderField" class="hidden">
+        <label class="label">Key Holder developer token (Bearer)</label>
+        <input id="htoken" type="password" autocomplete="off" placeholder="Enter keyholder token">
+      </div>
+      <label class="label">Dashboard view</label>
+      <select id="viewMode"><option value="wearer">My locks (wearer)</option><option value="keyholder">Keyholding locks</option><option value="lock">Focused lock ID</option></select>
+      <label class="label">Focused Lock ID (for "Focused lock ID" view)</label><input id="lockId" placeholder="Lock ID">
+    </div>
+      <div id="keyLockedNotice" class="notice hidden">API tokens are configured and locked. They are never shown here. Use <b>Clear credentials</b> to erase them before entering new tokens.</div>
+    <p class="muted small">Token scopes depend on view/actions (profile/locks/keyholding read & write as needed). The active token for this device mode is used for API calls.</p>
+    <button type="button" id="saveBtn" onclick="saveConfig()" style="margin-top:14px">Save and Connect</button>
+    <div id="setupMsg" class="notice hidden"></div>
+  </div>
+</section>
+
+<section id="dash" class="hidden">
+  <div class="card">
+    <div class="mode" id="modeName">Wearer Mode</div>
+    <div class="timeLabel">Time Passed</div>
+    <div class="time" id="timePassed">--</div>
+    <div class="timeLabel">Time Left</div>
+    <div class="time" id="time">--</div>
+    <div id="status" class="small muted">Connecting</div>
+  </div>
+
+  <div class="card">
+    <div class="statusline"><span class="muted">Lock</span><span class="statusValue" id="lockTitle">--</span></div>
+    <div class="statusline"><span class="muted">Session status</span><span class="statusValue" id="lockStatusVal">--</span></div>
+    <div class="statusline"><span class="muted">Frozen</span><span class="statusValue" id="frozenVal">--</span></div>
+    <div class="statusline"><span class="muted">End date</span><span class="statusValue" id="endVal">--</span></div>
+    <div class="statusline"><span class="muted">Keyholder</span><span class="statusValue" id="keyholderVal">--</span></div>
+    <div class="statusline"><span class="muted">Lock ID</span><span class="statusValue" id="lockIdVal">--</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Locks</h2>
+    <div id="locks" class="list"></div>
+    <div id="noLocks" class="muted small hidden">No locks found for this view.</div>
+  </div>
+
+  <div class="card">
+    <h2>Change Duration</h2>
+    <label class="label">Selected Lock ID</label>
+    <input id="actionLockId" placeholder="Lock ID">
+    <label class="label">Change</label>
+    <select id="durationOp">
+      <option value="add">Add time</option>
+      <option value="sub">Subtract time</option>
+    </select>
+    <div class="row" style="margin-top:10px">
+      <input id="durationAmount" type="number" min="1" step="1" value="1" inputmode="numeric">
+      <select id="durationUnit" style="width:auto;min-width:130px">
+        <option value="60">Minutes</option>
+        <option value="3600" selected>Hours</option>
+        <option value="86400">Days</option>
+        <option value="604800">Weeks</option>
+      </select>
+    </div>
+    <label class="label">Reason <span class="muted">(required)</span></label>
+    <input id="durationReason" maxlength="49" required placeholder="Enter a reason for this change">
+    <button type="button" onclick="changeDuration()" id="durationBtn" style="margin-top:12px">Change Duration</button>
+    <div class="grid2" style="margin-top:10px"><button type="button" class="secondary" onclick="doFreeze(true)">Freeze</button><button type="button" class="secondary" onclick="doFreeze(false)">Unfreeze</button></div>
+    <div id="subNote" class="notice hidden"></div>
+    <div id="msg" class="notice hidden"></div>
+  </div>
+
+  <div id="handoverCard" class="card hidden">
+    <h2>Hand Over</h2>
+    <p class="muted small">Preserve previously stored wearer credentials privately, clear this Wi-Fi connection and any saved keyholder token/view settings, and let the keyholder configure their own Wi-Fi and Key Holder token.</p>
+    <button type="button" class="danger" onclick="handover()">Hand Over to Keyholder</button>
+  </div>
+
+  <div class="card footerActions">
+    <button type="button" class="secondary" onclick="showSettings()">Settings</button>
+    <button type="button" id="clearCredentialsBtn" class="danger" onclick="clearCfg()">Clear credentials</button>
+  </div>
+
+  <div class="card"><h2>Details</h2><details><summary class="muted small">Raw session info</summary><pre id="raw"></pre></details></div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let selectedRole='';
+let currentLocks=[];
+let selectedLockId='';
+let timePassedSec=null;
+let timeLeftSec=null;
+let timerBaseMs=0;
+function applyTheme(theme){const root=document.documentElement;if(theme==='light'||theme==='dark')root.setAttribute('data-theme',theme);else root.removeAttribute('data-theme');localStorage.setItem('chaster-theme',theme);$('themeSelect').value=theme}
+function setTheme(t){applyTheme(t)} function initTheme(){applyTheme(localStorage.getItem('chaster-theme')||'dark')}
+async function jsonFetch(url,opts){const r=await fetch(url,opts);const t=await r.text();let d;try{d=JSON.parse(t)}catch(e){throw new Error('Invalid response')}if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function fmtSec(v){if(v===null||v===undefined||v==='')return '--';const n=Number(v);if(!Number.isFinite(n))return String(v);const s=Math.max(0,Math.floor(n));const d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),sec=s%60;return `${d}d ${h}h ${m}m ${sec}s`}
+function parseDateMs(v){if(!v) return null; const t=Date.parse(v); return Number.isFinite(t)?t:null;}
+function renderTimeCounters(){const now=Date.now();const elapsed=Math.max(0,Math.floor((now-timerBaseMs)/1000));$('timePassed').textContent=timePassedSec==null?'--':fmtSec(timePassedSec+elapsed);$('time').textContent=timeLeftSec==null?'--':fmtSec(Math.max(0,timeLeftSec-elapsed));}
+
+function chooseRole(role){
+  if(window.handoverPending)role='holder';
+  if(window.roleLocked&&role!==selectedRole)return;
+  selectedRole=role;
+  ['wearer','holder'].forEach(r=>{const b=$('role'+r.charAt(0).toUpperCase()+r.slice(1)); if(b) b.classList.toggle('selected',r===role);});
+  $('fields').classList.remove('hidden');
+  $('holderField').classList.toggle('hidden',role!=='holder');
+  $('roleSection').classList.toggle('hidden',!!window.roleLocked||!!window.handoverPending);
+  $('wearerFields').classList.toggle('hidden',!!window.handoverPending||(!!window.roleLocked&&role==='holder'));
+  $('handoverInfo').classList.toggle('hidden',!window.handoverPending);
+  $('roleText').textContent=window.handoverPending?'Key Holder handover setup: enter your Wi-Fi and your own Key Holder token. Wearer credentials remain private.':role==='holder'?'Key Holder mode is locked.':'Wearer mode uses your wearer credentials.';
+}
+function setMode(role){
+  selectedRole=role;
+  document.body.classList.toggle('holder-mode',role==='holder');
+  $('handoverCard').classList.toggle('hidden',role!=='wearer');
+  $('clearCredentialsBtn').classList.toggle('hidden',role==='holder');
+  $('modeName').textContent=role==='holder'?'Key Holder Mode':'Wearer Mode';
+  const holder=role==='holder';
+  $('durationOp').value='add';
+  $('durationOp').querySelector('option[value="sub"]').disabled=!holder;
+  $('subNote').textContent='Subtract time is only available in Key Holder mode.';
+  $('subNote').classList.toggle('hidden',holder);
 }
 
-void handleScan() {
-  if (!requireAuth()) return; JsonDocument d; JsonArray a=d["networks"].to<JsonArray>(); int n=WiFi.scanNetworks(false,true); for(int i=0;i<n;i++){ JsonObject o=a.add<JsonObject>(); o["ssid"]=WiFi.SSID(i); o["rssi"]=WiFi.RSSI(i); } WiFi.scanDelete(); String out; serializeJson(d,out); sendJson(200,out); }
-void captive() { server.sendHeader("Location","http://192.168.4.1/",true); server.send(302,"text/plain",""); }
-void handleRoot() {
-  if (!requireAuth()) return;
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "text/html; charset=utf-8", dashboardPage());
+async function scanWifi(){['scanBtn','scanTop'].forEach(id=>{const b=$(id);if(b)b.disabled=true});try{const x=await jsonFetch('/api/scan');const s=$('ssid');s.innerHTML='<option value="">Select network</option>';(x.networks||[]).forEach(n=>{const o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm)';s.appendChild(o)});s.onchange=()=>{if(s.value)$('ssidManual').value=s.value};$('setupMsg').textContent=(x.networks||[]).length?`Found ${x.networks.length} network(s).`:'No networks found.';$('setupMsg').classList.remove('hidden')}catch(e){$('setupMsg').textContent='Scan failed: '+e.message;$('setupMsg').classList.remove('hidden')}finally{['scanBtn','scanTop'].forEach(id=>{const b=$(id);if(b)b.disabled=false})}}
+function getSsid(){return $('ssid').value||$('ssidManual').value.trim()}
+async function saveConfig(){
+  if(!selectedRole){alert('Choose a role first.');return}
+  if(window.roleLocked){selectedRole=window.savedRole||selectedRole}
+  const ssid=getSsid(); if(!ssid){alert('Choose or enter a Wi-Fi network.');return}
+  const b=$('saveBtn'); b.disabled=true; b.textContent='Saving...';
+  try{
+    const payload={role:window.handoverPending?'holder':selectedRole,ssid,wifiPass:$('wpass').value,base:$('base').value,wearerToken:window.handoverPending?'':$('wtoken').value,holderToken:$('htoken').value,viewMode:$('viewMode').value,lockId:$('lockId').value};
+    const x=await jsonFetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    if(x.ok===false)throw new Error(x.error||'Save failed');
+    $('setupMsg').textContent='Saved. Connecting...';$('setupMsg').classList.remove('hidden'); setTimeout(load,1200);
+  }catch(e){alert(e.message)}finally{b.disabled=false;b.textContent='Save and Connect'}
 }
-void handleState() {
-  if (!requireAuth()) return;
-  JsonDocument d;
-  bool configured = holderToken.length() > 0 && wifiSsid.length() > 0;
-  d["ok"] = true; d["configured"] = configured;
-  d["role"] = "keyholder"; d["connected"] = WiFi.status() == WL_CONNECTED;
-  d["lockId"] = lockId; d["apiError"] = lastError; d["needsPassword"] = !dashboardPassword.length(); d["wifiSsid"] = wifiSsid;
-  d["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
-  JsonDocument data; if (deserializeJson(data, lastJson)) data["raw"] = lastJson;
-  if (dashboardPassword.length()) d["data"].set(data.as<JsonVariantConst>()); else d["data"] = JsonObject();
-  String out; serializeJson(d, out); sendJson(200, out);
+
+async function load(){
+  try{
+    const x=await jsonFetch('/api/status');
+    $('apInfo').classList.toggle('hidden',!x.setupAP);
+    if(!x.configured){
+      window.handoverPending=!!x.handoverPending; window.roleLocked=window.handoverPending; window.savedRole=window.handoverPending?'holder':''; window.credentialsLocked=false;
+      ['Wearer','Holder'].forEach(r=>{const el=$('role'+r); if(el) el.disabled=window.handoverPending;});
+      $('keyFields').classList.remove('hidden'); $('keyLockedNotice').classList.add('hidden');
+      $('setup').classList.remove('hidden'); $('dash').classList.add('hidden'); $('settingsBack').classList.add('hidden');
+      $('wifiInfo').textContent=window.handoverPending?'Enter your Wi-Fi and Key Holder token to finish handover.':(x.setupAP?'Setup AP active.':(x.ssid?'Saved Wi-Fi: '+x.ssid:'Enter your Wi-Fi and Chaster credentials.'));
+      $('ssidManual').value=x.ssid||''; $('base').value=x.base||'https://api.chaster.app'; $('viewMode').value=x.viewMode||'wearer'; $('lockId').value=x.lockId||'';
+      if(window.handoverPending){selectedRole='holder';chooseRole('holder');$('roleWearer').disabled=true;$('roleHolder').disabled=true;$('holderField').classList.remove('hidden');}
+      else $('handoverInfo').classList.add('hidden');
+      return;
+    }
+    window.handoverPending=!!x.handoverPending; window.savedRole=x.role||''; window.roleLocked=!!window.savedRole; window.credentialsLocked=true;
+    setMode(x.role||'wearer');
+    $('setup').classList.add('hidden'); $('dash').classList.remove('hidden'); $('settingsBack').classList.add('hidden');
+    refresh();
+  }catch(e){$('setup').classList.remove('hidden');$('dash').classList.add('hidden');$('apInfo').classList.remove('hidden');$('wifiInfo').textContent='Unable to contact ESP32. Open 192.168.4.1 if needed.'}
 }
-void handleRefresh() {
-  if (!requireAuth()) return;
-  refreshLock(); if (lastError.length()) { sendError(502, lastError); return; }
-  sendJson(200, "{\"ok\":true}");
+
+function renderSelectedLock(){
+  const lock=currentLocks.find(l=> (l._id||l.id||'')===selectedLockId) || currentLocks[0] || null;
+  if(!lock){$('lockTitle').textContent='--';$('lockIdVal').textContent='--';$('lockStatusVal').textContent='--';$('frozenVal').textContent='--';$('endVal').textContent='--';$('keyholderVal').textContent='--';timePassedSec=null;timeLeftSec=null;renderTimeCounters();return;}
+  selectedLockId=lock._id||lock.id||selectedLockId||'';
+  $('actionLockId').value=selectedLockId;
+  $('lockTitle').textContent=lock.title||'(untitled)';
+  $('lockIdVal').textContent=selectedLockId||'--';
+  $('lockStatusVal').textContent=lock.status||'--';
+  $('frozenVal').textContent=(lock.isFrozen?'yes':'no');
+  $('endVal').textContent=lock.endDate||lock.expectedEndDate||'--';
+  $('keyholderVal').textContent=(lock.keyholder&&(lock.keyholder.username||lock.keyholder.name))||'--';
+  const start=parseDateMs(lock.startDate);
+  const end=parseDateMs(lock.endDate||lock.expectedEndDate);
+  const now=Date.now();
+  timePassedSec = start!=null ? Math.max(0, Math.floor((now-start)/1000)) : null;
+  timeLeftSec = end!=null ? Math.max(0, Math.floor((end-now)/1000)) : null;
+  timerBaseMs = Date.now();
+  renderTimeCounters();
 }
-void handleFreeze() {
-  if (!requireAuth()) return;
-  if (!lockId.length()) { sendError(400, "Select a specific lock first."); return; }
-  JsonDocument input; if (deserializeJson(input, server.arg("plain"))) { sendError(400, "Invalid JSON."); return; }
-  if (!input["isFrozen"].is<bool>()) { sendError(400, "isFrozen must be true or false."); return; }
-  JsonDocument body; body["isFrozen"] = input["isFrozen"].as<bool>();
-  String payload; serializeJson(body, payload); String response;
-  if (!apiRequest("POST", "/locks/" + lockId + "/freeze", payload, response)) { sendError(502, lastError); return; }
-  refreshLock();
-  JsonDocument out; out["ok"] = true;
-  String message = input["isFrozen"].as<bool>() ? "Chaster accepted the freeze request." : "Chaster accepted the unfreeze request.";
-  if (lastError.length()) message += " The action was accepted, but the lock refresh failed: " + lastError;
-  else message += " Lock data refreshed.";
-  out["message"] = message;
-  String result; serializeJson(out, result); sendJson(200, result);
+function renderLocks(arr){currentLocks=Array.isArray(arr)?arr:[];const root=$('locks');root.innerHTML='';if(!currentLocks.length){$('noLocks').classList.remove('hidden');selectedLockId='';renderSelectedLock();return}$('noLocks').classList.add('hidden');if(!selectedLockId || !currentLocks.find(l=> (l._id||l.id||'')===selectedLockId)){selectedLockId=currentLocks[0]._id||currentLocks[0].id||'';}currentLocks.forEach(l=>{const id=l._id||l.id||'';const title=l.title||'(untitled)';const status=l.status||'unknown';const frozen=l.isFrozen?'yes':'no';const end=l.endDate||'';const kh=(l.keyholder&&(l.keyholder.username||l.keyholder.name))||'';const sh=(l.sharedLock&&l.sharedLock.name)||'';const el=document.createElement('div');el.className='lockItem';el.innerHTML=`<h3>${esc(title)}</h3><div><span class="pill">${esc(status)}</span><span class="pill">frozen: ${esc(frozen)}</span></div><div class="small muted" style="margin-top:6px"><div><b>ID:</b> <code>${esc(id)}</code></div>${end?`<div><b>End:</b> ${esc(end)}</div>`:''}${kh?`<div><b>Keyholder:</b> ${esc(kh)}</div>`:''}${sh?`<div><b>Shared lock:</b> ${esc(sh)}</div>`:''}</div><button class="secondary" style="margin-top:8px" onclick="selectLock('${esc(id)}')">Use for actions</button>`;root.appendChild(el)});renderSelectedLock();}
+function selectLock(id){selectedLockId=id;renderSelectedLock();msg('Selected lock '+id,false)}
+
+async function refresh(){try{const x=await jsonFetch('/api/status');if(x.ok===false){$('status').textContent=x.error||'Error';$('status').className='small error';renderLocks([]);$('raw').textContent=JSON.stringify(x,null,2);return}$('status').textContent='Connected';$('status').className='small success';setMode(x.role||selectedRole||'wearer');const locks=x.locks||[]; renderLocks(locks);$('raw').textContent=JSON.stringify(x.raw||x,null,2).slice(0,6000)}catch(e){$('status').textContent=e.message;$('status').className='small error'}}
+
+async function showSettings(){
+  try{
+    const x=await jsonFetch('/api/config');
+    $('dash').classList.add('hidden'); $('setup').classList.remove('hidden'); $('settingsBack').classList.remove('hidden');
+    $('apInfo').classList.toggle('hidden',!x.setupAP); window.handoverPending=!!x.handoverPending; selectedRole=x.role||''; window.savedRole=selectedRole; window.roleLocked=!!selectedRole; window.credentialsLocked=!!x.configured;
+    if(selectedRole)chooseRole(selectedRole); initTheme();
+    ['Wearer','Holder'].forEach(r=>{const el=$('role'+r); if(el) el.disabled=window.roleLocked;});
+    $('keyFields').classList.toggle('hidden',window.credentialsLocked); $('keyLockedNotice').classList.toggle('hidden',!window.credentialsLocked);
+    $('roleSection').classList.toggle('hidden',!!window.roleLocked||!!window.handoverPending);
+    $('wearerFields').classList.toggle('hidden',selectedRole==='holder'||!!window.handoverPending);
+    $('holderField').classList.toggle('hidden',selectedRole!=='holder');
+    $('ssidManual').value=x.ssid||''; $('base').value=x.base||'https://api.chaster.app'; $('viewMode').value=x.viewMode||'wearer'; $('lockId').value=x.lockId||''; $('wtoken').value=''; $('htoken').value=''; $('wpass').value='';
+  }catch(e){alert(e.message)}
 }
-void handleUpdateTime() {
-  if (!requireAuth()) return;
-  if (!lockId.length()) { sendError(400, "Select a specific lock first."); return; }
-  JsonDocument input; if (deserializeJson(input, server.arg("plain"))) { sendError(400, "Invalid JSON."); return; }
-  if (!input["duration"].is<long>()) { sendError(400, "duration must be signed seconds."); return; }
-  long duration = input["duration"].as<long>();
-  if (!duration || duration < -31536000L || duration > 31536000L) { sendError(400, "Duration must be between -365 and 365 days."); return; }
-  JsonDocument body; body["duration"] = duration; String payload; serializeJson(body, payload); String response;
-  if (!apiRequest("POST", "/locks/" + lockId + "/update-time", payload, response)) { sendError(502, lastError); return; }
-  refreshLock(); JsonDocument out; out["ok"] = true;
-  String message = duration > 0 ? "Chaster accepted the add-time request." : "Chaster accepted the remove-time request.";
-  if (lastError.length()) message += " The action was accepted, but the lock refresh failed: " + lastError;
-  else message += " Lock data refreshed.";
-  out["message"] = message;
-  String result; serializeJson(out, result); sendJson(200, result);
-}
-void handleSelectLock() {
-  if (!requireAuth()) return;
-  JsonDocument d; if (deserializeJson(d, server.arg("plain"))) { sendError(400, "Invalid JSON."); return; }
-  String requestedId = d["lockId"] | "";
-  requestedId.trim();
-  if (requestedId.length() > 128 || requestedId.indexOf("/") >= 0 || requestedId.indexOf("\\") >= 0 || requestedId.indexOf("?") >= 0 || requestedId.indexOf("#") >= 0) {
-    sendError(400, "Lock ID is invalid."); return;
+function backToDash(){$('settingsBack').classList.add('hidden');$('setup').classList.add('hidden');$('dash').classList.remove('hidden');load()}
+function msg(t,bad){const m=$('msg');m.textContent=t;m.className='notice '+(bad?'error':'success');m.classList.remove('hidden')}
+async function doFreeze(isFrozen){const lockId=$('actionLockId').value.trim();if(!lockId){msg('Enter/select a lock ID',true);return}if(!confirm((isFrozen?'Freeze':'Unfreeze')+' lock '+lockId+'?'))return;try{const x=await jsonFetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'freeze',lockId,isFrozen:!!isFrozen})});if(x.ok===false)throw new Error(x.error||'Failed');msg('Request sent.',false);setTimeout(refresh,800)}catch(e){msg(e.message,true)}}
+async function changeDuration(){const lockId=$('actionLockId').value.trim();const op=$('durationOp').value;const amount=Math.max(1,Math.floor(Number($('durationAmount').value)||0));const unit=Math.max(1,Math.floor(Number($('durationUnit').value)||3600));const reason=$('durationReason').value.trim();if(!lockId){msg('Enter/select a lock ID',true);return}if(amount<1){msg('Enter a duration of at least 1.',true);return}if(op==='sub'&&selectedRole!=='holder'){msg('Subtract time is only available in Key Holder mode.',true);return}if(!reason){msg('A reason is required.',true);$('durationReason').focus();return}if(reason.length>49){msg('Reason must be 49 characters or fewer.',true);return}const delta=(op==='add'?1:-1)*amount*unit;if(!confirm((op==='add'?'Add ':'Subtract ')+amount+' '+($('durationUnit').selectedOptions[0]?.text||'unit(s)')+'?\nReason: '+reason))return;$('durationBtn').disabled=true;try{const x=await jsonFetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'update_time',lockId,duration:Math.trunc(delta)})});if(x.ok===false)throw new Error(x.error||'Failed');msg('Request sent.',false);$('durationReason').value='';setTimeout(refresh,800)}catch(e){msg(e.message,true)}finally{$('durationBtn').disabled=false}}
+async function handover(){if(!confirm('Hand over this ESP32? Previously stored wearer credentials will remain private. Wi-Fi settings, any saved keyholder token, and view settings will be cleared.'))return;try{await jsonFetch('/api/handover',{method:'POST'});$('dash').classList.add('hidden');$('setup').classList.remove('hidden');$('wifiInfo').textContent='Handover enabled. Connect to the lockdash setup Wi-Fi and configure your own network and Key Holder token.';setTimeout(load,700)}catch(e){alert(e.message)}}
+async function clearCfg(){if(!confirm('Erase saved credentials and configuration? (Saved Wi-Fi may be kept.)'))return;try{await jsonFetch('/api/clear',{method:'POST'});location.href='http://192.168.4.1/'}catch(e){alert(e.message)}}
+initTheme();window.addEventListener('load',load);setInterval(()=>{if(!$('dash').classList.contains('hidden'))renderTimeCounters()},1000);setInterval(()=>{if(!$('dash').classList.contains('hidden'))refresh()},30000);
+</script></body></html>
+)HTML";
+
+void loadConfig(){
+  cfg=Config();
+  if(!prefs.begin("chaster", true))return;
+  cfg.role=prefs.getString("role","");
+  cfg.wifiSsid=prefs.getString("ssid","");
+  cfg.wifiPass=prefs.getString("wpass","");
+  cfg.apiBase=prefs.getString("base","https://api.chaster.app");
+  cfg.wearerToken=prefs.getString("wtoken","");
+  cfg.holderToken=prefs.getString("htoken","");
+  cfg.viewMode=prefs.getString("mode","wearer");
+  cfg.lockId=prefs.getString("lock","");
+  cfg.handoverPending=prefs.getBool("handover",false);
+  // migration from previous schema
+  if(!cfg.wearerToken.length() && !cfg.holderToken.length() && prefs.isKey("token")){
+    cfg.wearerToken=prefs.getString("token",""); cfg.role="wearer";
   }
-  lockId = requestedId;
-  // Persist the one lock selected for this keyholder device.
-  prefs.begin("chaster", false);
-  prefs.putString("holder_lock_id", lockId);
-  // Prevent legacy migration from restoring a stale selection after reboot.
-  prefs.remove("lock_id");
   prefs.end();
-  refreshLock(); if (lastError.length()) { sendError(502, lastError); return; }
-  sendJson(200, "{\"ok\":true}");
+  cfg.apiBase.trim(); if(cfg.apiBase.endsWith("/")) cfg.apiBase.remove(cfg.apiBase.length()-1); if(!cfg.apiBase.length()) cfg.apiBase="https://api.chaster.app";
+  if(cfg.viewMode!="wearer" && cfg.viewMode!="keyholder" && cfg.viewMode!="lock") cfg.viewMode="wearer";
+  if(cfg.role!="wearer" && cfg.role!="holder") cfg.role = cfg.wearerToken.length()?"wearer":"";
 }
-void handleHistory() {
-  if (!requireAuth()) return;
-  if (!lockId.length()) { sendError(400, "Choose a specific lock first."); return; }
-  String response;
-  if (!apiRequest("POST", "/locks/" + lockId + "/history", "{\"limit\":20}", response)) { sendError(502, lastError); return; }
-  JsonDocument result; if (deserializeJson(result, response)) { sendError(502, "Chaster returned invalid history JSON."); return; }
-  JsonDocument out; out["ok"] = true; out["data"].set(result.as<JsonVariantConst>());
-  String body; serializeJson(out, body); sendJson(200, body);
-}
-void handleConfig() {
-  if (!requireAuth()) return;
-  JsonDocument d; if (deserializeJson(d, server.arg("plain"))) { sendError(400, "Invalid JSON."); return; }
-  String ssid = d["ssid"] | ""; String pass = d["wifiPassword"] | ""; String token = d["token"] | ""; String newLockId = d["lockId"] | "";
-  token.trim();
-  // Avoid accidentally storing a pasted Authorization header as the token itself.
-  if (token.startsWith("Bearer ")) { token.remove(0, 7); token.trim(); }
-  String newDashPassword = d["dashboardPassword"] | ""; newDashPassword.trim();
-  if (!ssid.length() || !token.length() || !newLockId.length()) { sendError(400, "Wi-Fi SSID, Chaster developer token and lock ID are required."); return; }
-  if (!dashboardPassword.length() && newDashPassword.length() < 10) { sendError(400, "Set a dashboard password of at least 10 characters."); return; }
-  // The device is configured only with the keyholder account.
-  if (holderToken.length()) { sendError(409, "A keyholder token is already configured. Replace it from the dashboard."); return; }
-  prefs.begin("chaster", false);
-  prefs.putString("holder_token", token); prefs.putString("holder_lock_id", newLockId); prefs.putString("ssid", ssid);
-  if (!dashboardPassword.length()) prefs.putString("dash_pw", newDashPassword);
-  if (pass.length()) prefs.putString("wifi_pw", pass); else prefs.remove("wifi_pw");
-  prefs.putString("role", "keyholder"); prefs.putBool("handover", false);
-  prefs.remove("wearer_token"); prefs.remove("token"); prefs.remove("wearer_lock_id"); prefs.remove("lock_id");
-  prefs.end();
-  holderToken = token; role = "keyholder"; handoverPending = false;
-  wifiSsid = ssid; wifiPassword = pass; lockId = newLockId; lastJson = "{}"; lastError = "";
-  server.send(200, "application/json", "{\"ok\":true}");
-  delay(500); ESP.restart();
-}
-void handleUpdateToken() {
-  if (!requireAuth()) return;
-  if (role != "keyholder" || handoverPending) { sendError(403, "Keyholder token replacement is available only in keyholder mode."); return; }
-  JsonDocument d; if (deserializeJson(d, server.arg("plain"))) { sendError(400, "Invalid JSON."); return; }
-  String token = d["token"] | ""; token.trim();
-  if (token.startsWith("Bearer ")) { token.remove(0, 7); token.trim(); }
-  if (!token.length()) { sendError(400, "A Chaster developer token is required."); return; }
-  prefs.begin("chaster", false); prefs.putString("holder_token", token); prefs.end();
-  sendJson(200, "{\"ok\":true}"); delay(500); ESP.restart();
-}
-void handleUpdateWiFi() {
-  if (!requireAuth()) return;
-  if (!holderToken.length()) { sendError(409, "Complete keyholder setup before changing Wi-Fi."); return; }
-  JsonDocument d; if (deserializeJson(d, server.arg("plain"))) { sendError(400, "Invalid JSON."); return; }
-  String ssid = d["ssid"] | ""; String pass = d["wifiPassword"] | ""; ssid.trim();
-  if (!ssid.length()) { sendError(400, "Wi-Fi network name is required."); return; }
-  prefs.begin("chaster", false); prefs.putString("ssid", ssid);
-  if (pass.length()) prefs.putString("wifi_pw", pass); else prefs.remove("wifi_pw");
-  prefs.end();
-  sendJson(200, "{\"ok\":true}"); delay(500); ESP.restart();
-}
-void handleSetPassword() {
-  if (!requireAuth()) return;
-  if (dashboardPassword.length()) { sendError(409, "Dashboard password is already set. Use authenticated access to reset all credentials if it is lost."); return; }
-  JsonDocument d; if (deserializeJson(d, server.arg("plain"))) { sendError(400, "Invalid JSON."); return; }
-  String password = d["password"] | ""; password.trim();
-  if (password.length() < 10) { sendError(400, "Password must be at least 10 characters."); return; }
-  prefs.begin("chaster", false); prefs.putString("dash_pw", password); prefs.end();
-  sendJson(200, "{\"ok\":true}"); delay(500); ESP.restart();
-}
-void handleReset() {
-  if (!requireAuth()) return;
-  prefs.begin("chaster", false); prefs.clear(); prefs.end();
-  sendJson(200, "{\"ok\":true}"); delay(500); ESP.restart();
-}
-void startSetupAP() {
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAPConfig(AP_IP, AP_GATEWAY, AP_SUBNET);
-  if (!setupAP) {
-    setupAP = WiFi.softAP(AP_NAME, AP_PASSWORD);
-    dnsServer.start(53, "*", AP_IP);
-  }
-}
-void connectWiFi() {
-  // Setup AP is only active during first-time setup, handover, or Wi-Fi failure.
-  if (!wifiSsid.length() || handoverPending) { startSetupAP(); return; }
-  // Switching from AP+STA to STA tears down the setup AP; clear the flag so fallback recreates it.
-  WiFi.mode(WIFI_STA); setupAP = false; WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
-  uint32_t started = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) delay(100);
-  if (WiFi.status() != WL_CONNECTED) startSetupAP();
-  else { dnsServer.stop(); WiFi.softAPdisconnect(true); setupAP = false; }
-}
-void loadConfig() {
-  prefs.begin("chaster", true);
-  wifiSsid = prefs.getString("ssid", ""); wifiPassword = prefs.getString("wifi_pw", ""); dashboardPassword = prefs.getString("dash_pw", "");
-  holderToken = prefs.getString("holder_token", "");
-  role = "keyholder"; handoverPending = false;
-  lockId = prefs.getString("holder_lock_id", "");
-  // A previous wearer-only installation must be provisioned with a keyholder token.
-  if (!holderToken.length()) { handoverPending = true; wifiSsid = ""; wifiPassword = ""; }
-  prefs.end();
-}
-} // namespace
 
-void setup() {
-  Serial.begin(115200); delay(250); loadConfig(); connectWiFi();
-  if (WiFi.status() != WL_CONNECTED) startSetupAP();
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/generate_204", HTTP_GET, captive); server.on("/hotspot-detect.html", HTTP_GET, captive); server.on("/connecttest.txt", HTTP_GET, captive); server.on("/api/scan", HTTP_GET, handleScan);
-  server.on("/api/state", HTTP_GET, handleState);
-  server.on("/api/refresh", HTTP_POST, handleRefresh);
-  server.on("/api/freeze", HTTP_POST, handleFreeze);
-  server.on("/api/update-time", HTTP_POST, handleUpdateTime);
-  server.on("/api/select-lock", HTTP_POST, handleSelectLock);
-  server.on("/api/history", HTTP_POST, handleHistory);
-  server.on("/api/config", HTTP_POST, handleConfig);
-  server.on("/api/set-password", HTTP_POST, handleSetPassword);
-  server.on("/api/update-wifi", HTTP_POST, handleUpdateWiFi);
-  server.on("/api/update-token", HTTP_POST, handleUpdateToken);
-  server.on("/api/reset", HTTP_POST, handleReset);
+void sendJson(int code,JsonDocument& d){String out;serializeJson(d,out);server.sendHeader("Cache-Control","no-store");server.send(code,"application/json",out);}
+
+bool apiRequest(const String& method,const String& path,const String& bodyJson,String& out,int& codeOut){
+  String tok=activeToken();
+  if(WiFi.status()!=WL_CONNECTED){lastError="Wi-Fi is not connected";codeOut=-1;return false;}
+  if(!tok.length()){lastError="Developer token not configured";codeOut=-1;return false;}
+  WiFiClientSecure client; client.setInsecure(); client.setTimeout(15000);
+  HTTPClient http; http.setTimeout(15000);
+  String url=cfg.apiBase+path;
+  if(!http.begin(client,url)){lastError="HTTPS begin failed";codeOut=-1;return false;}
+  http.addHeader("Authorization","Bearer "+tok);
+  http.addHeader("Accept","application/json");
+  if(bodyJson.length()) http.addHeader("Content-Type","application/json");
+  if(method=="GET") codeOut=http.GET();
+  else if(method=="POST") codeOut=http.POST(bodyJson);
+  else {http.end(); lastError="Unsupported method"; return false;}
+  if(codeOut>0){out=http.getString(); http.end(); return codeOut>=200&&codeOut<300;} else {lastError=http.errorToString(codeOut); http.end(); return false;}
+}
+
+void handleStatus(){
+  JsonDocument d; bool configured=!cfg.handoverPending && cfg.role.length()>0 && activeToken().length()>0 && cfg.wifiSsid.length()>0;
+  d["configured"]=configured; d["handoverPending"]=cfg.handoverPending; d["role"]=cfg.role; d["ssid"]=cfg.wifiSsid; d["setupAP"]=setupAP; d["base"]=cfg.apiBase; d["viewMode"]=cfg.viewMode; d["lockId"]=cfg.lockId;
+  if(!configured){sendJson(200,d);return;}
+
+  JsonDocument raw; String out; int code=0;
+  if(apiRequest("GET","/auth/profile","",out,code)){
+    JsonDocument p; if(!deserializeJson(p,out)){ raw["profile"]=p; d["profile"]=p; }
+  }
+  JsonArray locks=d["locks"].to<JsonArray>();
+  bool ok=true; String err;
+  if(cfg.viewMode=="lock"){
+    if(!cfg.lockId.length()){ d["ok"]=false; d["error"]="Focused lock view requires a Lock ID."; sendJson(200,d); return; }
+    if(apiRequest("GET", "/locks/"+cfg.lockId, "", out, code)){
+      JsonDocument l; if(!deserializeJson(l,out)) { locks.add(l.as<JsonVariant>()); raw["lock"]=l; } else { ok=false; err="Invalid lock JSON"; }
+    } else { ok=false; err=lastError.length()?lastError:(String("HTTP ")+code+" "+out.substring(0,200)); }
+  } else if(cfg.viewMode=="keyholder"){
+    if(apiRequest("POST","/keyholding/locks/search","{\"status\":\"locked\"}",out,code)){
+      JsonDocument r; if(!deserializeJson(r,out)){
+        raw["keyholding"]=r;
+        if(r.is<JsonArray>()) { for(JsonVariant v: r.as<JsonArray>()) locks.add(v); }
+        else if(r.is<JsonObject>()){
+          for(const char* k : {"locks","results","data"}){ if(r[k].is<JsonArray>()){ for(JsonVariant v: r[k].as<JsonArray>()) locks.add(v); break; } }
+        }
+      } else { ok=false; err="Invalid keyholding locks JSON"; }
+    } else { ok=false; err=lastError.length()?lastError:(String("HTTP ")+code+" "+out.substring(0,200)); }
+  } else {
+    if(apiRequest("GET","/locks?status=active","",out,code)){
+      JsonDocument r; if(!deserializeJson(r,out)){
+        raw["locks"]=r;
+        if(r.is<JsonArray>()) { for(JsonVariant v: r.as<JsonArray>()) locks.add(v); }
+        else if(r.is<JsonObject>()){
+          for(const char* k : {"results","locks","data"}){ if(r[k].is<JsonArray>()){ for(JsonVariant v: r[k].as<JsonArray>()) locks.add(v); break; } }
+        }
+      } else { ok=false; err="Invalid locks JSON"; }
+    } else { ok=false; err=lastError.length()?lastError:(String("HTTP ")+code+" "+out.substring(0,200)); }
+  }
+  d["ok"]=ok; if(!ok) d["error"]=err; d["raw"]=raw; sendJson(200,d);
+}
+
+void handleConfigGet(){
+  JsonDocument d; d["role"]=cfg.role; d["ssid"]=cfg.wifiSsid; d["base"]=cfg.apiBase; d["viewMode"]=cfg.viewMode; d["lockId"]=cfg.lockId;
+  d["configured"]=!cfg.handoverPending && cfg.role.length()>0 && activeToken().length()>0 && cfg.wifiSsid.length()>0;
+  d["handoverPending"]=cfg.handoverPending; d["setupAP"]=setupAP; sendJson(200,d);
+}
+
+void handleConfigPost(){
+  JsonDocument in; if(deserializeJson(in,server.arg("plain"))){server.send(400,"application/json","{\"ok\":false,\"error\":\"Invalid JSON\"}");return;}
+  String role=in["role"]|""; String ssid=in["ssid"]|""; String wpass=in["wifiPass"]|""; String base=in["base"]|"https://api.chaster.app"; String wtoken=in["wearerToken"]|""; String htoken=in["holderToken"]|""; String viewMode=in["viewMode"]|"wearer"; String lockId=in["lockId"]|"";
+  if(role!="wearer"&&role!="holder"){server.send(400,"application/json","{\"ok\":false,\"error\":\"Invalid role\"}");return;}
+  base.trim(); if(base.endsWith("/")) base.remove(base.length()-1); if(!base.length()) base="https://api.chaster.app";
+  if(viewMode!="wearer" && viewMode!="keyholder" && viewMode!="lock") viewMode="wearer";
+
+  if(cfg.handoverPending){
+    if(role!="holder"||!ssid.length()||!htoken.length()){server.send(400,"application/json","{\"ok\":false,\"error\":\"Handover setup requires Wi-Fi and a Key Holder token.\"}");return;}
+    prefs.begin("chaster",false);
+    prefs.putString("role","holder"); prefs.putString("ssid",ssid); if(wpass.length()) prefs.putString("wpass",wpass); prefs.putString("base",base); prefs.putString("htoken",htoken); prefs.putString("mode",viewMode); prefs.putString("lock",lockId); prefs.putBool("handover",false);
+    prefs.end(); loadConfig();
+    if(!connectWiFi()){server.send(200,"application/json","{\"ok\":false,\"error\":\"Saved, but Wi-Fi connection failed. Setup network remains available.\"}");return;}
+    server.send(200,"application/json","{\"ok\":true}"); return;
+  }
+
+  if(cfg.role.length() && role!=cfg.role){server.send(409,"application/json","{\"ok\":false,\"error\":\"Role is locked. Use Clear credentials before changing role.\"}");return;}
+  if(cfg.wearerToken.length() && wtoken.length()){server.send(409,"application/json","{\"ok\":false,\"error\":\"Wearer token is locked. Use Clear credentials before changing it.\"}");return;}
+  if(cfg.holderToken.length() && htoken.length()){server.send(409,"application/json","{\"ok\":false,\"error\":\"Key Holder token is locked. Use Clear credentials before changing it.\"}");return;}
+
+  if(!ssid.length()) ssid=cfg.wifiSsid; if(!ssid.length()){server.send(400,"application/json","{\"ok\":false,\"error\":\"Wi-Fi SSID is required\"}");return;}
+  String effW = wtoken.length()?wtoken:cfg.wearerToken; String effH = htoken.length()?htoken:cfg.holderToken;
+  if(role=="wearer" && !effW.length()){server.send(400,"application/json","{\"ok\":false,\"error\":\"Wearer token is required\"}");return;}
+  if(role=="holder" && !effH.length()){server.send(400,"application/json","{\"ok\":false,\"error\":\"Key Holder token is required\"}");return;}
+  if(!wpass.length() && cfg.wifiSsid!=ssid){server.send(400,"application/json","{\"ok\":false,\"error\":\"Wi-Fi password is required for a new network\"}");return;}
+
+  prefs.begin("chaster",false);
+  prefs.putString("role",role); prefs.putString("ssid",ssid); if(wpass.length()) prefs.putString("wpass",wpass); prefs.putString("base",base); prefs.putString("mode",viewMode); prefs.putString("lock",lockId);
+  if(wtoken.length()) prefs.putString("wtoken",wtoken);
+  if(htoken.length()) prefs.putString("htoken",htoken);
+  prefs.end(); loadConfig();
+  if(!connectWiFi()){server.send(200,"application/json","{\"ok\":false,\"error\":\"Saved, but Wi-Fi connection failed. Setup network remains available.\"}");return;}
+  server.send(200,"application/json","{\"ok\":true}");
+}
+
+void handleScan(){int n=WiFi.scanNetworks(false,true); JsonDocument d; JsonArray a=d["networks"].to<JsonArray>(); for(int i=0;i<n;i++){JsonObject o=a.add<JsonObject>(); o["ssid"]=WiFi.SSID(i); o["rssi"]=WiFi.RSSI(i);} WiFi.scanDelete(); sendJson(200,d);} 
+
+void handleHandover(){
+  if(cfg.role!="wearer" || !cfg.wearerToken.length()){
+    server.send(409,"application/json","{\"ok\":false,\"error\":\"Hand Over is available after wearer setup.\"}"); return;
+  }
+  prefs.begin("chaster",false);
+  prefs.putString("role","holder"); prefs.remove("ssid"); prefs.remove("wpass"); prefs.remove("htoken"); prefs.remove("mode"); prefs.remove("lock"); prefs.putBool("handover",true);
+  prefs.end();
+  cfg.role="holder"; cfg.wifiSsid=""; cfg.wifiPass=""; cfg.holderToken=""; cfg.viewMode="keyholder"; cfg.lockId=""; cfg.handoverPending=true;
+  server.send(200,"application/json","{\"ok\":true,\"handoverPending\":true}");
+  delay(150); WiFi.disconnect(false,false); startSetupAP();
+}
+
+void handleClear(){
+  prefs.begin("chaster",false);
+  String savedSsid=prefs.getString("ssid",""); String savedPass=prefs.getString("wpass","");
+  prefs.clear();
+  if(savedSsid.length()) prefs.putString("ssid",savedSsid); if(savedPass.length()) prefs.putString("wpass",savedPass);
+  prefs.end(); loadConfig(); startSetupAP();
+  server.send(200,"application/json","{\"ok\":true}");
+}
+
+void handleAction(){
+  JsonDocument in; if(deserializeJson(in,server.arg("plain"))){server.send(400,"application/json","{\"ok\":false,\"error\":\"Invalid JSON\"}");return;}
+  String action=in["action"]|""; String lockId=in["lockId"]|""; String out; int code=0; bool ok=false;
+  if(!lockId.length()){server.send(400,"application/json","{\"ok\":false,\"error\":\"lockId required\"}");return;}
+  if(action=="freeze"){ bool isFrozen=in["isFrozen"]|false; JsonDocument b; b["isFrozen"]=isFrozen; String body; serializeJson(b,body); ok=apiRequest("POST", "/locks/"+lockId+"/freeze", body, out, code); }
+  else if(action=="update_time"){ long duration=in["duration"]|0; if(duration==0){server.send(400,"application/json","{\"ok\":false,\"error\":\"non-zero duration required\"}");return;} JsonDocument b; b["duration"]=(long long)duration; String body; serializeJson(b,body); ok=apiRequest("POST", "/locks/"+lockId+"/update-time", body, out, code); }
+  else {server.send(400,"application/json","{\"ok\":false,\"error\":\"Unknown action\"}");return;}
+  JsonDocument d; d["ok"]=ok; if(!ok){d["error"]=lastError.length()?lastError:(String("HTTP ")+code); if(out.length()) d["detail"]=out.substring(0,1200);} else if(out.length()){JsonDocument r; if(!deserializeJson(r,out)) d["result"]=r;} sendJson(200,d);
+}
+
+void captive(){server.sendHeader("Location","http://192.168.4.1/",true);server.send(302,"text/plain","");}
+void noContent(){server.send(204,"text/plain","");}
+void stopSetupAP(){dnsServer.stop(); WiFi.softAPdisconnect(true); setupAP=false; WiFi.mode(WIFI_STA);} 
+void startSetupAP(){WiFi.mode(WIFI_AP_STA); WiFi.softAPConfig(AP_IP,AP_GATEWAY,AP_SUBNET); if(!setupAP){if(WiFi.softAP(AP_SSID,AP_PASSWORD)){setupAP=true;Serial.println("Setup AP ready at 192.168.4.1");}else Serial.println("Setup AP failed");} if(!dnsServer.start(53,"*",AP_IP)) Serial.println("DNS failed");}
+bool connectWiFi(){ if(!cfg.wifiSsid.length()) return false; WiFi.mode(WIFI_AP_STA); if(WiFi.status()==WL_CONNECTED){ if(WiFi.SSID()==cfg.wifiSsid){stopSetupAP(); return true;} WiFi.disconnect(false,false); delay(50);} WiFi.begin(cfg.wifiSsid.c_str(),cfg.wifiPass.c_str()); unsigned long start=millis(); while(WiFi.status()!=WL_CONNECTED && millis()-start<WIFI_TIMEOUT_MS){dnsServer.processNextRequest(); server.handleClient(); delay(50);} if(WiFi.status()==WL_CONNECTED){stopSetupAP(); Serial.print("Wi-Fi connected: "); Serial.println(WiFi.localIP()); return true;} Serial.println("Wi-Fi connection failed"); startSetupAP(); return false; }
+void maintainWiFi(){ static unsigned long lastAttempt=0; if(!cfg.wifiSsid.length()) return; if(WiFi.status()==WL_CONNECTED) return; if(millis()-lastAttempt<10000) return; lastAttempt=millis(); WiFi.mode(WIFI_AP_STA); WiFi.begin(cfg.wifiSsid.c_str(),cfg.wifiPass.c_str()); }
+
+void setup(){
+  Serial.begin(115200); delay(300); loadConfig(); WiFi.mode(WIFI_AP_STA); startSetupAP();
+  server.on("/",HTTP_GET,[](){server.send(200,"text/html",INDEX_HTML);});
+  server.on("/favicon.ico",HTTP_GET,noContent); server.on("/robots.txt",HTTP_GET,noContent);
+  server.on("/generate_204",HTTP_GET,captive); server.on("/hotspot-detect.html",HTTP_GET,captive); server.on("/connecttest.txt",HTTP_GET,captive);
+  server.on("/api/status",HTTP_GET,handleStatus); server.on("/api/config",HTTP_GET,handleConfigGet); server.on("/api/config",HTTP_POST,handleConfigPost);
+  server.on("/api/scan",HTTP_GET,handleScan); server.on("/api/handover",HTTP_POST,handleHandover); server.on("/api/clear",HTTP_POST,handleClear); server.on("/api/action",HTTP_POST,handleAction);
   server.onNotFound(captive);
-  server.begin();
-  if (WiFi.status() == WL_CONNECTED && activeToken().length()) refreshLock();
-  Serial.println("Chaster ESP32 dashboard ready.");
-  Serial.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP() : WiFi.softAPIP());
+  if(!cfg.handoverPending && cfg.role.length() && activeToken().length() && cfg.wifiSsid.length()) connectWiFi();
+  server.begin(); Serial.println("HTTP server started");
 }
-void loop() {
-  dnsServer.processNextRequest(); server.handleClient();
-  // Keep the setup AP available as a recovery path if the configured Wi-Fi drops later.
-  static uint32_t lastWifiAttempt = 0;
-  if (wifiSsid.length() && !handoverPending && WiFi.status() != WL_CONNECTED && millis() - lastWifiAttempt >= 15000) {
-    if (!setupAP) startSetupAP();
-    WiFi.reconnect();
-    lastWifiAttempt = millis();
-  }
-  if (WiFi.status() == WL_CONNECTED && setupAP && !handoverPending) {
-    dnsServer.stop(); WiFi.softAPdisconnect(true); setupAP = false;
-  }
-  if (WiFi.status() == WL_CONNECTED && activeToken().length() && !handoverPending && millis() - lastRefresh >= REFRESH_MS) refreshLock();
-  delay(2);
-}
+void loop(){dnsServer.processNextRequest(); server.handleClient(); maintainWiFi(); delay(2);}
+
