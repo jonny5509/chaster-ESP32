@@ -1,5 +1,7 @@
 # Chaster ESP32 Dashboard
 
+[![Downloads](https://img.shields.io/github/downloads/jonny5509/chaster-ESP32/total?label=downloads)](https://github.com/jonny5509/chaster-ESP32/releases) [![Version](https://img.shields.io/github/v/release/jonny5509/chaster-ESP32?display_name=tag&sort=semver)](https://github.com/jonny5509/chaster-ESP32/releases/latest)
+
 ESP32 dashboard for [Chaster](https://chaster.app) (`https://api.chaster.app`), rebuilt in the same architecture/style as the reference EmlaLock ESP32 dashboard flow (captive portal, Wi-Fi scan, local status/config/action APIs, embedded SPA) with a **matching handover flow**.
 
 ## Features
